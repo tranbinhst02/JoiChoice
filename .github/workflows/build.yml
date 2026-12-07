@@ -1,0 +1,115 @@
+name: Build IPA
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-ipa-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build IPA
+    runs-on: macos-26
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+
+      # The repository holds only this workflow and source.zip (uploaded from a phone): unpack the
+      # project into the workspace and build it from there.
+      - name: Unpack source
+        run: |
+          set -euo pipefail
+          unzip -q -o source.zip -d .
+          ls
+
+      # The newest Xcode on the image (the project needs Xcode 26 or later for its .icon files).
+      - name: Select Xcode
+        run: |
+          XCODE=$(ls -d /Applications/Xcode_*.app | grep -v -i beta | sort -V | tail -1)
+          echo "Using $XCODE"
+          sudo xcode-select -s "$XCODE/Contents/Developer"
+          echo "DEVELOPER_DIR=$XCODE/Contents/Developer" >> "$GITHUB_ENV"
+          xcodebuild -version
+
+      # Packages resolved on their own, with the full output, so a failure says which package
+      # and why (xcbeautify hides the reason under "Could not resolve package dependencies").
+      - name: Resolve packages
+        run: |
+          set -o pipefail
+          rm -rf .spm
+          xcodebuild -resolvePackageDependencies \
+            -workspace BitChord.xcworkspace -scheme BitChord \
+            -clonedSourcePackagesDirPath .spm \
+            -skipPackagePluginValidation -skipMacroValidation 2>&1 | tee resolve.log
+          echo "---- packages ----"
+          ls .spm/checkouts .spm/artifacts 2>/dev/null || true
+
+      - name: Build
+        run: |
+          set -o pipefail
+          xcodebuild build \
+            -workspace BitChord.xcworkspace -scheme BitChord -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath .derived-release -clonedSourcePackagesDirPath .spm \
+            -skipPackagePluginValidation -skipMacroValidation \
+            -jobs "$(sysctl -n hw.ncpu)" \
+            COMPILER_INDEX_STORE_ENABLE=NO \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            2>&1 | tee build.log | { if command -v xcbeautify >/dev/null; then xcbeautify --is-ci --renderer github-actions; else cat; fi; }
+
+      - name: Show compiler errors
+        if: failure()
+        run: |
+          echo "==== resolve ===="; tail -n 40 resolve.log 2>/dev/null || true
+          echo "==== compile errors ===="; grep -E "error:" build.log 2>/dev/null | sort -u | head -200 || true
+
+      - name: Package IPA
+        run: |
+          set -euo pipefail
+          APP=.derived-release/Build/Products/Release-iphoneos/BitChord.app
+          [ -d "$APP" ] || { echo "no app at $APP"; exit 1; }
+          VERSION=$(/usr/libexec/PlistBuddy -c "Print CFBundleShortVersionString" "$APP/Info.plist")
+          BUILD=$(/usr/libexec/PlistBuddy -c "Print CFBundleVersion" "$APP/Info.plist")
+          STAGE=$(mktemp -d)
+          mkdir -p "$STAGE/Payload"
+          cp -R "$APP" "$STAGE/Payload/"
+          STAGED="$STAGE/Payload/BitChord.app"
+          # Inside out: frameworks, each extension with its entitlements, then the app. Ad-hoc
+          # signatures; the sideloader re-signs with the installer's own Apple ID.
+          find "$STAGED" -name "*.framework" -type d -prune | while read -r fw; do
+            codesign --force --sign - --timestamp=none "$fw"
+          done
+          codesign --force --sign - --timestamp=none --entitlements App/Config/BitChordWidget.entitlements \
+            "$STAGED/PlugIns/BitChordWidgetExtension.appex"
+          codesign --force --sign - --timestamp=none --entitlements App/Config/BitChordShare.entitlements \
+            "$STAGED/PlugIns/BitChordShareExtension.appex"
+          codesign --force --sign - --timestamp=none --entitlements App/Config/BitChord.entitlements "$STAGED"
+          mkdir -p build
+          OUT="build/JoiTunes-$VERSION-$BUILD-${GITHUB_RUN_NUMBER}.ipa"
+          (cd "$STAGE" && zip -qry - Payload) > "$OUT"
+          ls -lh "$OUT"
+          echo "IPA=$OUT" >> "$GITHUB_ENV"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ipa
+          path: build/*.ipa
+          retention-days: 30
+
+      # A release asset downloads as the .ipa itself, which a phone can open in a sideloader.
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="build-${GITHUB_RUN_NUMBER}"
+          gh release create "$TAG" "$IPA" \
+            --title "Joi Tunes build ${GITHUB_RUN_NUMBER}" \
+            --notes "Joi Tunes (lõi nhạc YouTube Music). Cài bằng Feather / AltStore / SideStore / Sideloadly." \
+            --target "$GITHUB_SHA"
